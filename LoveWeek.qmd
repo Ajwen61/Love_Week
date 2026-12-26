@@ -1,0 +1,331 @@
+---
+title: "LoveWeek"
+author: "Anthony Wen, Crystal Zhu"
+date: today
+format:
+  dashboard:
+    theme: default
+    orientation: rows
+    css: LoveWeek.css
+    embed-resources: true
+    execute:
+      echo: false
+      warning: false
+---
+
+# What Makes a Team Win?
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(broom)
+library(scales)
+library(plotly)
+library(htmlwidgets)
+library(htmltools)
+
+team_box <- read.csv("C:/Users/rache/Downloads/team_box.csv")
+game_box <- read.csv("C:/Users/rache/Downloads/game_box (1).csv")
+
+team_game <- team_box |>
+  mutate(
+    game_date = as.Date(game_date),
+    win = as.integer(team_winner),
+    home = as.integer(team_home_away == "home"),
+    away = as.integer(team_home_away == "away"),
+    margin = team_score - opponent_team_score,
+    fg_pct = field_goals_made / pmax(field_goals_attempted, 1),
+    tp_pct = three_point_field_goals_made / pmax(three_point_field_goals_attempted, 1),
+    ft_pct = free_throws_made / pmax(free_throws_attempted, 1)
+  )
+
+home_away_rates <- team_game |>
+  group_by(team_display_name, team_home_away) |>
+  summarise(
+    games = n(),
+    win_rate = mean(win, na.rm = TRUE),
+    avg_margin = mean(margin, na.rm = TRUE),
+    avg_points = mean(team_score, na.rm = TRUE),
+    avg_fg_pct = mean(fg_pct, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  pivot_wider(
+    names_from = team_home_away,
+    values_from = c(games, win_rate, avg_margin, avg_points, avg_fg_pct)
+  ) |>
+  mutate(
+    home_win_adv = win_rate_home - win_rate_away
+  )
+
+player_prod <- game_box |>
+  filter(active, !did_not_play) |>
+  mutate(
+    production = points + rebounds + assists + steals + blocks - turnovers
+  ) |>
+  group_by(game_id, team_id, team_display_name) |>
+  mutate(
+    team_prod = sum(production, na.rm = TRUE),
+    prod_share = if_else(team_prod > 0, production / team_prod, 0),
+    bench_flag = !starter
+  ) |>
+  summarise(
+    bench_prod_share = sum(prod_share[bench_flag], na.rm = TRUE),
+    bench_balance = if (
+      sum(bench_flag, na.rm = TRUE) > 1 &&
+      sum(prod_share[bench_flag], na.rm = TRUE) > 0
+    ) {
+      1 - sum((prod_share[bench_flag] / sum(prod_share[bench_flag], na.rm = TRUE))^2, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    superstar_share = max(prod_share, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+team_style <- player_prod |>
+  group_by(team_display_name) |>
+  summarise(
+    bench_depth_raw = mean(bench_prod_share + replace_na(bench_balance, 0), na.rm = TRUE),
+    bench_balance_raw = mean(bench_balance, na.rm = TRUE),
+    superstar_raw = mean(superstar_share, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    bench_depth = as.numeric(scale(bench_depth_raw)),
+    superstar = as.numeric(scale(superstar_raw))
+  )
+
+model_df <- team_game |>
+  select(
+    game_id, team_id, team_display_name,
+    win, home, away, fg_pct, tp_pct, ft_pct,
+    assists, total_rebounds, turnovers, steals, blocks
+  ) |>
+  left_join(player_prod, by = c("game_id", "team_id", "team_display_name")) |>
+  filter(!is.na(bench_balance), !is.na(superstar_share)) |>
+  mutate(
+    bench_depth = as.numeric(scale(bench_prod_share + replace_na(bench_balance, 0))),
+    superstar = as.numeric(scale(superstar_share)),
+    home_s = as.numeric(scale(home)),
+    away_s = as.numeric(scale(away)),
+    fg_pct_s = as.numeric(scale(fg_pct)),
+    tp_pct_s = as.numeric(scale(tp_pct)),
+    ft_pct_s = as.numeric(scale(ft_pct)),
+    ast_s = as.numeric(scale(assists)),
+    reb_s = as.numeric(scale(total_rebounds)),
+    tov_s = as.numeric(scale(turnovers))
+  )
+
+fit <- glm(
+  win ~ home_s + bench_depth + superstar + fg_pct_s + tp_pct_s + ft_pct_s + ast_s + reb_s + tov_s,
+  data = model_df,
+  family = binomial()
+)
+
+factor_effects <- tibble(
+  factor = c("Home court", "Away court", "Bench depth", "Superstar"),
+  plain_language = c(
+    "Teams tend to win more when they play at home.",
+    "This is the flip side of home court: teams generally win less on the road.",
+    "Teams with a more even, reliable bench tend to win more.",
+    "Teams with a standout player tend to win more, but this is the weakest of the three main positive signals."
+  ),
+  correlation_with_winning = c(
+    cor(model_df$win, model_df$home_s, use = "complete.obs"),
+    cor(model_df$win, model_df$away_s, use = "complete.obs"),
+    cor(model_df$win, model_df$bench_depth, use = "complete.obs"),
+    cor(model_df$win, model_df$superstar, use = "complete.obs")
+  ),
+  adjusted_odds_ratio = c(
+    exp(coef(fit)["home_s"]),
+    1 / exp(coef(fit)["home_s"]),
+    exp(coef(fit)["bench_depth"]),
+    exp(coef(fit)["superstar"])
+  ),
+  p_value = c(
+    summary(fit)$coefficients["home_s", "Pr(>|z|)"],
+    summary(fit)$coefficients["home_s", "Pr(>|z|)"],
+    summary(fit)$coefficients["bench_depth", "Pr(>|z|)"],
+    summary(fit)$coefficients["superstar", "Pr(>|z|)"]
+  )
+) |>
+  mutate(
+    correlation_with_winning = round(correlation_with_winning, 3),
+    adjusted_odds_ratio = round(adjusted_odds_ratio, 2),
+    p_value = signif(p_value, 3)
+  )
+
+factor_rank <- factor_effects |>
+  mutate(abs_correlation = abs(correlation_with_winning)) |>
+  arrange(desc(abs_correlation))
+
+home_click_script <- "
+function(el, x) {
+  var box = document.getElementById('home-click-box');
+  if (!box) return;
+  el.on('plotly_click', function(d) {
+    box.innerHTML = d.points[0].customdata;
+  });
+}
+"
+
+style_click_script <- "
+function(el, x) {
+  var box = document.getElementById('style-click-box');
+  if (!box) return;
+  el.on('plotly_click', function(d) {
+    box.innerHTML = d.points[0].customdata;
+  });
+}
+"
+```
+
+::::: panel-tabset
+## Introduction
+
+This project looks at which team traits go with winning. I compare home games and away games, then compare bench depth and superstar reliance. For the player-level part, I use helpful stats like points, rebounds, assists, steals, and blocks, and I subtract turnovers so the score rewards productive play.
+
+## Visual 1: Home Court vs Away Court
+
+```{r}
+home_plot_data <- home_away_rates |>
+  filter(!is.na(win_rate_home), !is.na(win_rate_away))
+
+home_customdata <- home_plot_data |>
+  transmute(
+    custom_text = paste0(
+      '<div style="font-size:18px;font-weight:700;margin-bottom:8px;">', team_display_name, '</div>',
+      '<div><strong>Home win rate:</strong> ', percent(win_rate_home, accuracy = 0.1), '</div>',
+      '<div><strong>Away win rate:</strong> ', percent(win_rate_away, accuracy = 0.1), '</div>',
+      '<div><strong>Home games:</strong> ', games_home, '</div>',
+      '<div><strong>Away games:</strong> ', games_away, '</div>',
+      '<div><strong>Home scoring margin:</strong> ', round(avg_margin_home, 1), '</div>',
+      '<div><strong>Away scoring margin:</strong> ', round(avg_margin_away, 1), '</div>',
+      '<div><strong>Home shooting:</strong> ', percent(avg_fg_pct_home, accuracy = 0.1), '</div>',
+      '<div><strong>Away shooting:</strong> ', percent(avg_fg_pct_away, accuracy = 0.1), '</div>'
+    )
+  )
+
+home_plot <- plot_ly(
+  home_plot_data,
+  x = ~win_rate_away,
+  y = ~win_rate_home,
+  type = "scatter",
+  mode = "markers",
+  marker = list(size = 10, color = "rgba(130,130,130,0.45)", line = list(width = 0)),
+  customdata = home_customdata$custom_text,
+  text = ~paste0(
+    "<b>", team_display_name, "</b><br>",
+    "Away win rate: ", percent(win_rate_away, accuracy = 0.1), "<br>",
+    "Home win rate: ", percent(win_rate_home, accuracy = 0.1), "<br>",
+    "Away games: ", games_away, "<br>",
+    "Home games: ", games_home
+  ),
+  hoverinfo = "text"
+) |>
+  layout(
+    title = list(text = "Home Court vs Away Court"),
+    xaxis = list(title = "Away win rate", zeroline = FALSE),
+    yaxis = list(title = "Home win rate", zeroline = FALSE),
+    margin = list(l = 80, r = 30, t = 80, b = 70),
+    shapes = list(
+      list(type = "line", x0 = 0.5, x1 = 0.5, y0 = 0, y1 = 1, xref = "x", yref = "paper",
+           line = list(color = "gray55", dash = "dash")),
+      list(type = "line", x0 = 0, x1 = 1, y0 = 0.5, y1 = 0.5, xref = "paper", yref = "y",
+           line = list(color = "gray55", dash = "dash"))
+    )
+  ) |>
+  onRender(home_click_script)
+
+home_plot
+```
+
+::: {#home-click-box style="border:1px solid #d9d9d9; border-radius:8px; background:#fafafa; padding:12px; margin-top:10px;"}
+Click a dot to see the team summary here.
+:::
+
+## Takeaway 1
+
+The home-court signal is the clearest of the four factors. Teams are more likely to win at home than away, and the relationship is strong enough to stand out even before we look at bench depth or star power.
+
+```{r}
+knitr::kable(
+  factor_effects |>
+    select(factor, plain_language, correlation_with_winning, adjusted_odds_ratio, p_value),
+  col.names = c("Factor", "Plain-language meaning", "Correlation with winning", "Adjusted odds ratio", "P-value"),
+  align = c("l", "l", "r", "r", "r")
+)
+```
+
+**How to read this table:** positive correlation means the factor tends to go with more winning; negative means it goes with less winning. The adjusted odds ratio comes from a model that also accounts for shooting, rebounding, assists, steals, blocks, and turnovers.
+
+## Visual 2: Bench Depth vs Superstar
+
+```{r}
+style_plot_data <- team_style |>
+  mutate(
+    custom_text = paste0(
+      '<div style="font-size:18px;font-weight:700;margin-bottom:8px;">', team_display_name, '</div>',
+      '<div><strong>Bench depth score:</strong> ', round(bench_depth, 2), '</div>',
+      '<div><strong>Star score:</strong> ', round(superstar, 2), '</div>',
+      '<div><strong>Raw bench depth score:</strong> ', round(bench_depth_raw, 2), '</div>',
+      '<div><strong>Bench balance score:</strong> ', round(bench_balance_raw, 2), '</div>',
+      '<div><strong>Top player share:</strong> ', percent(superstar_raw, accuracy = 0.1), '</div>'
+    )
+  )
+
+style_plot <- plot_ly(
+  style_plot_data,
+  x = ~superstar,
+  y = ~bench_depth,
+  type = "scatter",
+  mode = "markers",
+  marker = list(size = 10, color = "rgba(130,130,130,0.45)", line = list(width = 0)),
+  customdata = style_plot_data$custom_text,
+  text = ~paste0(
+    "<b>", team_display_name, "</b><br>",
+    "Star score: ", round(superstar, 2), "<br>",
+    "Bench depth score: ", round(bench_depth, 2), "<br>",
+    "Raw bench depth score: ", round(bench_depth_raw, 2)
+  ),
+  hoverinfo = "text"
+) |>
+  layout(
+    title = list(text = "Bench Depth vs Superstar"),
+    xaxis = list(title = "Superstar reliance", zeroline = FALSE),
+    yaxis = list(title = "Bench depth / balance", zeroline = FALSE),
+    margin = list(l = 80, r = 30, t = 80, b = 70),
+    shapes = list(
+      list(type = "line", x0 = 0, x1 = 0, y0 = min(style_plot_data$bench_depth, na.rm = TRUE), y1 = max(style_plot_data$bench_depth, na.rm = TRUE),
+           line = list(color = "gray55", dash = "dash")),
+      list(type = "line", x0 = min(style_plot_data$superstar, na.rm = TRUE), x1 = max(style_plot_data$superstar, na.rm = TRUE), y0 = 0, y1 = 0,
+           line = list(color = "gray55", dash = "dash"))
+    )
+  ) |>
+  onRender(style_click_script)
+
+style_plot
+```
+
+::: {#style-click-box style="border:1px solid #d9d9d9; border-radius:8px; background:#fafafa; padding:12px; margin-top:10px;"}
+Click a dot to see the team summary here.
+:::
+
+## Takeaway 2
+
+Bench depth matters: teams with more even production across the roster tend to win more often. Superstar reliance also helps, but in this model it is weaker than home-court advantage and bench depth.
+
+```{r}
+factor_rank |>
+  select(factor, plain_language, correlation_with_winning, adjusted_odds_ratio, p_value) |>
+  knitr::kable(
+    col.names = c("Factor", "Plain-language meaning", "Correlation with winning", "Adjusted odds ratio", "P-value"),
+    align = c("l", "l", "r", "r", "r")
+  )
+```
+
+## Conclusion
+
+Using the data you loaded, the strongest overall factor is **home court**, followed by **bench depth** and then **superstar reliance**. The best team-building signals are still the basic box-score stats that help a team score efficiently and avoid mistakes: shooting well, rebounding, creating assists, and limiting turnovers.
+:::::
